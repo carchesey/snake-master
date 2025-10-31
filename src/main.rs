@@ -12,12 +12,14 @@ use snake_window::draw::to_coord_u32;
 const BACK_COLOR: Color = [0.5, 0.5, 0.5, 1.0];
 
 fn main() {
-    // 定义窗口大小的参数
+    // 定义窗口大小的参数（游戏区宽高）
     let (width, height) = (30, 30);
+    // 右侧 UI 区域占用的列数（用于显示分数等信息），不计入游戏区域
+    let ui_cols: i32 = 8;
 
     // 定义游戏窗口
     let mut window: PistonWindow =
-        WindowSettings::new("Snake", [to_coord_u32(width), to_coord_u32(height)])
+        WindowSettings::new("Snake", [to_coord_u32(width + ui_cols), to_coord_u32(height)])
             .exit_on_esc(true)
             .build()
             .unwrap();

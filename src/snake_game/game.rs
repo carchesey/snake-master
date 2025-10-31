@@ -21,6 +21,20 @@ const GAMEOVER_COLOR: Color = [0.90, 0.00, 0.00, 0.5];
 
 /// 移动周期，每过多长时间进行一次移动
 const MOVING_PERIOD: f64 = 0.3;
+/// 冲刺双击判定时间窗
+const DASH_WINDOW: f64 = 0.3;
+/// 冲刺冷却时间
+const DASH_COOLDOWN: f64 = 2.0;
+/// 冲刺步数
+const DASH_STEPS: i32 = 3;
+/// 计分器颜色
+const SCORE_COLOR: Color = [1.0, 1.0, 1.0, 1.0];
+/// 右侧 UI 区域的列宽（需要与 main.rs 中 ui_cols 保持一致）
+const SCORE_UI_COLS: i32 = 8;
+/// 障碍物颜色（纯红）
+const OBSTACLE_COLOR: Color = [1.0, 0.0, 0.0, 1.0];
+/// 每局障碍物数量
+const OBSTACLE_COUNT: usize = 7;
 
 /// 游戏主体
 #[derive(Debug)]
@@ -43,12 +57,24 @@ pub struct Game {
     waiting_time: f64,
     /// 是否暂停
     game_pause: bool,
+    /// 总流逝时间（用于双击/冷却判定）
+    elapsed_time: f64,
+    /// 上一次方向键
+    last_tap_dir: Option<Direction>,
+    /// 上一次方向键时间
+    last_tap_time: f64,
+    /// 冲刺冷却到期时间
+    dash_cooldown_until: f64,
+    /// 分数
+    score: u32,
+    /// 障碍物列表
+    obstacles: Vec<(i32, i32)>,
 }
 
 impl Game {
     /// 初始化游戏数据
     pub fn new(width: i32, height: i32) -> Game {
-        Game {
+        let mut game = Game {
             snake: Snake::new(2, 2),
             food_exists: true,
             food_x: 6,
@@ -58,7 +84,15 @@ impl Game {
             game_over: false,
             waiting_time: 0.0,
             game_pause: false,
-        }
+            elapsed_time: 0.0,
+            last_tap_dir: None,
+            last_tap_time: -1.0,
+            dash_cooldown_until: 0.0,
+            score: 0,
+            obstacles: Vec::new(),
+        };
+        game.generate_obstacles();
+        game
     }
 
     /// 对外暴露的控制方法
@@ -90,6 +124,21 @@ impl Game {
             if d == self.snake.head_direction().opposite() {
                 return;
             }
+
+            // 双击冲刺判断与冷却
+            let now = self.elapsed_time;
+            let is_double_tap = self.last_tap_dir == Some(d) && (now - self.last_tap_time) <= DASH_WINDOW;
+            let can_dash = now >= self.dash_cooldown_until;
+
+            if is_double_tap && can_dash && !self.game_pause {
+                self.perform_dash(d);
+                self.dash_cooldown_until = now + DASH_COOLDOWN;
+                self.last_tap_dir = None; // 防止连锁触发
+                return;
+            } else {
+                self.last_tap_dir = Some(d);
+                self.last_tap_time = now;
+            }
         }
 
         // 如果为有效输入，直接刷新蛇的方向
@@ -102,11 +151,13 @@ impl Game {
         if self.food_exists && self.food_x == head_x && self.food_y == head_y {
             self.food_exists = false;
             self.snake.restore_tail();
+            self.score += 1;
         }
     }
 
     /// 对外暴露的游戏绘制
     pub fn draw(&self, con: &Context, g: &mut G2d) {
+        // 固定大小绘制（不自适应缩放）
         self.snake.draw(con, g);
         if self.food_exists {
             draw_block(
@@ -119,6 +170,18 @@ impl Game {
             );
         }
 
+        // 绘制障碍物
+        for &(ox, oy) in &self.obstacles {
+            draw_block(
+                OBSTACLE_COLOR,
+                Shape::Round(6.0, 8),
+                ox,
+                oy,
+                con,
+                g,
+            );
+        }
+
         // 上边框
         draw_rectangle(T_BORDER_COLOR, 0, 0, self.width, 1, con, g);
         // 下边框
@@ -126,15 +189,10 @@ impl Game {
         // 左边框
         draw_rectangle(L_BORDER_COLOR, 0, 1, 1, self.height - 2, con, g);
         // 右边框
-        draw_rectangle(
-            R_BORDER_COLOR,
-            self.width - 1,
-            1,
-            1,
-            self.height - 2,
-            con,
-            g,
-        );
+        draw_rectangle(R_BORDER_COLOR, self.width - 1, 1, 1, self.height - 2, con, g);
+
+        // 右侧阿拉伯数字计分（七段数码管样式，右对齐显示）
+        self.draw_score_digits(con, g);
 
         // 如果游戏失败 绘制游戏失败画面
         if self.game_over {
@@ -151,6 +209,8 @@ impl Game {
 
         // 增加游戏的等待时间
         self.waiting_time += delta_time;
+        // 累积总时间（用于双击/冷却）
+        self.elapsed_time += delta_time;
 
         if !self.food_exists {
             self.add_food()
@@ -161,6 +221,116 @@ impl Game {
         }
     }
 
+    /// 在右侧绘制七段数码管风格的分数字符（右对齐）
+    fn draw_score_digits(&self, con: &Context, g: &mut G2d) {
+        // 每个数字的网格宽高与间距（单位：格）
+        let digit_w: i32 = 3; // 横段长度
+        let _digit_h: i32 = 5; // 总高度（包含上下横段和中横段位置）
+        let space: i32 = 1;   // 数字间距
+
+        // 将分数转字符串，至少显示 0
+        let score_str = self.score.to_string();
+        let num_digits = score_str.len() as i32;
+
+        // 在右侧 UI 区域内右对齐显示（UI 区域为 [self.width .. self.width+SCORE_UI_COLS)）
+        let total_w = num_digits * digit_w + (num_digits - 1) * space;
+        let ui_left = self.width; // 紧贴游戏右边框外一列开始
+        let ui_right = self.width + SCORE_UI_COLS - 1; // UI 区域最右边格
+        let start_x = (ui_right - total_w + 1).max(ui_left);
+        let base_y = 2; // 距离顶部内边 2 格
+
+        for (i, ch) in score_str.chars().enumerate() {
+            let x = start_x + i as i32 * (digit_w + space);
+            self.draw_digit(ch, x, base_y, con, g);
+        }
+    }
+
+    /// 绘制单个数字（七段）到以 (x, y) 为左上角的 3x5 区域。
+    fn draw_digit(&self, ch: char, x: i32, y: i32, con: &Context, g: &mut G2d) {
+        // 段位命名：a 顶部，b 右上，c 右下，d 底部，e 左下，f 左上，g 中部
+        // 每段用若干个格子的长条表示，粗细为 1 格。
+        let a = 0b0000001; // 仅占位，实际用掩码数组
+        let _ = a; // 避免未使用警告（仅占位说明）
+
+        // 数字到段位掩码映射：bit 顺序 [a,b,c,d,e,f,g] -> 从最低位开始到最高位或反之
+        // 这里采用从最高位到最低位：a(6), b(5), c(4), d(3), e(2), f(1), g(0)
+        fn mask_for_digit(d: char) -> u8 {
+            match d {
+                '0' => 0b1111110, // a b c d e f
+                '1' => 0b0110000, // b c
+                '2' => 0b1101101, // a b g e d
+                '3' => 0b1111001, // a b g c d
+                '4' => 0b0110011, // f g b c
+                '5' => 0b1011011, // a f g c d
+                '6' => 0b1011111, // a f g e c d
+                '7' => 0b1110000, // a b c
+                '8' => 0b1111111, // all
+                '9' => 0b1111011, // a b c d f g
+                _ => 0,
+            }
+        }
+
+        let m = mask_for_digit(ch);
+
+        // 段绘制帮助：使用 draw_rectangle 画长条
+        let draw_h = |xx: i32, yy: i32, len: i32, con: &Context, g: &mut G2d| {
+            draw_rectangle(SCORE_COLOR, xx, yy, len, 1, con, g);
+        };
+        let draw_v = |xx: i32, yy: i32, len: i32, con: &Context, g: &mut G2d| {
+            draw_rectangle(SCORE_COLOR, xx, yy, 1, len, con, g);
+        };
+
+        // a: 顶部水平条 (x .. x+2, y)
+        if (m & 0b1000000) != 0 { draw_h(x, y, 3, con, g); }
+        // b: 右上垂直条 (x+2, y+1 .. y+2)
+        if (m & 0b0100000) != 0 { draw_v(x + 2, y + 1, 2, con, g); }
+        // c: 右下垂直条 (x+2, y+3 .. y+4)
+        if (m & 0b0010000) != 0 { draw_v(x + 2, y + 3, 2, con, g); }
+        // d: 底部水平条 (x .. x+2, y+4)
+        if (m & 0b0001000) != 0 { draw_h(x, y + 4, 3, con, g); }
+        // e: 左下垂直条 (x, y+3 .. y+4)
+        if (m & 0b0000100) != 0 { draw_v(x, y + 3, 2, con, g); }
+        // f: 左上垂直条 (x, y+1 .. y+2)
+        if (m & 0b0000010) != 0 { draw_v(x, y + 1, 2, con, g); }
+        // g: 中部水平条 (x .. x+2, y+2)
+        if (m & 0b0000001) != 0 { draw_h(x, y + 2, 3, con, g); }
+    }
+
+    /// 生成障碍物（避免出生点附近、蛇身、边框、食物、重复）
+    fn generate_obstacles(&mut self) {
+        self.obstacles.clear();
+        let mut rng = thread_rng();
+
+        let mut attempts = 0;
+        while self.obstacles.len() < OBSTACLE_COUNT && attempts < 10_000 {
+            attempts += 1;
+            let x = rng.gen_range(1..self.width - 1);
+            let y = rng.gen_range(1..self.height - 1);
+
+            if self.is_near_spawn(x, y) {
+                continue;
+            }
+            if self.snake.over_tail(x, y) {
+                continue;
+            }
+            if self.food_exists && x == self.food_x && y == self.food_y {
+                continue;
+            }
+            if self.obstacles.iter().any(|&(ox, oy)| ox == x && oy == y) {
+                continue;
+            }
+            self.obstacles.push((x, y));
+        }
+    }
+
+    /// 是否靠近出生点（避免在蛇出生附近生成障碍物）
+    fn is_near_spawn(&self, x: i32, y: i32) -> bool {
+        // 蛇初始位于 (4,2),(3,2),(2,2) 朝右，这里以 (3,2) 为中心，曼哈顿距离<=3 视为靠近
+        let cx = 3;
+        let cy = 2;
+        (x - cx).abs() + (y - cy).abs() <= 3
+    }
+
     /// 添加果子
     fn add_food(&mut self) {
         let mut rng = thread_rng();
@@ -168,7 +338,9 @@ impl Game {
         let mut new_x = rng.gen_range(1..self.width - 1);
         let mut new_y = rng.gen_range(1..self.height - 1);
 
-        while self.snake.over_tail(new_x, new_y) {
+        while self.snake.over_tail(new_x, new_y)
+            || self.obstacles.iter().any(|&(ox, oy)| ox == new_x && oy == new_y)
+        {
             new_x = rng.gen_range(1..self.width - 1);
             new_y = rng.gen_range(1..self.height - 1);
         }
@@ -182,6 +354,11 @@ impl Game {
         let (next_x, next_y) = self.snake.next_head(dir);
 
         if self.snake.over_tail(next_x, next_y) {
+            return false;
+        }
+
+        // 障碍物碰撞
+        if self.obstacles.iter().any(|&(ox, oy)| ox == next_x && oy == next_y) {
             return false;
         }
 
@@ -202,6 +379,21 @@ impl Game {
         self.waiting_time = 0.0;
     }
 
+    /// 冲刺：尝试快速向前推进多步
+    fn perform_dash(&mut self, d: Direction) {
+        for _ in 0..DASH_STEPS {
+            if self.check_if_snake_alive(Some(d)) {
+                self.snake.move_forward(Some(d));
+                self.check_eating();
+            } else {
+                self.game_over = true;
+                break;
+            }
+        }
+        // 冲刺后重置移动等待
+        self.waiting_time = 0.0;
+    }
+
     /// 重置游戏
     fn restart(&mut self) {
         self.snake = Snake::new(2, 2);
@@ -211,5 +403,11 @@ impl Game {
         self.food_y = 4;
         self.game_over = false;
         self.game_pause = false;
+        self.elapsed_time = 0.0;
+        self.last_tap_dir = None;
+        self.last_tap_time = -1.0;
+        self.dash_cooldown_until = 0.0;
+        self.score = 0;
+        self.generate_obstacles();
     }
 }
