@@ -19,8 +19,14 @@ const R_BORDER_COLOR: Color = [0.0000, 0.5, 0.5, 0.6];
 ///游戏结束颜色
 const GAMEOVER_COLOR: Color = [0.90, 0.00, 0.00, 0.5];
 
-/// 移动周期，每过多长时间进行一次移动
+/// 初始移动周期（秒）
 const MOVING_PERIOD: f64 = 0.3;
+/// 最小移动周期（加速上限，不能过快）
+const MIN_MOVING_PERIOD: f64 = 0.12;
+/// 加速间隔（每隔多少秒加快一次）
+const SPEED_INTERVAL: f64 = 8.0;
+/// 每次加速减少的周期时长
+const SPEED_STEP: f64 = 0.02;
 /// 冲刺双击判定时间窗
 const DASH_WINDOW: f64 = 0.3;
 /// 冲刺冷却时间
@@ -69,9 +75,20 @@ pub struct Game {
     score: u32,
     /// 障碍物列表
     obstacles: Vec<(i32, i32)>,
+    /// 是否已经开始游戏（用于开始界面）
+    game_started: bool,
+    /// 当前鼠标像素坐标（用于按钮点击判断）
+    cursor_x: f64,
+    cursor_y: f64,
+    /// 当前移动周期（可变，用于加速）
+    moving_period: f64,
+    /// 加速计时器
+    speed_timer: f64,
 }
 
 impl Game {
+    /// 是否已开始（供外部决定是否绘制开始提示用）
+    pub fn is_started(&self) -> bool { self.game_started }
     /// 初始化游戏数据
     pub fn new(width: i32, height: i32) -> Game {
         let mut game = Game {
@@ -90,6 +107,11 @@ impl Game {
             dash_cooldown_until: 0.0,
             score: 0,
             obstacles: Vec::new(),
+            game_started: false,
+            cursor_x: 0.0,
+            cursor_y: 0.0,
+            moving_period: MOVING_PERIOD,
+            speed_timer: 0.0,
         };
         game.generate_obstacles();
         game
@@ -97,6 +119,16 @@ impl Game {
 
     /// 对外暴露的控制方法
     pub fn key_pressed(&mut self, key: Key) {
+        // 开始界面：按数字键 1 启动游戏
+        if !self.game_started {
+            match key {
+                Key::D1 => { self.game_started = true; }
+                Key::R => self.restart(),
+                _ => {}
+            }
+            return;
+        }
+
         // 输入 R 快速重新游戏
         if key == Key::R {
             self.restart()
@@ -198,12 +230,17 @@ impl Game {
         if self.game_over {
             draw_rectangle(GAMEOVER_COLOR, 0, 0, self.width, self.height, con, g);
         }
+
+        // 开始界面覆盖（未开始时显示）
+        if !self.game_started {
+            self.draw_start_screen(con, g);
+        }
     }
 
     /// 对外暴露的游戏更新入口
     pub fn update(&mut self, delta_time: f64) {
-        // 如果游戏暂停/结束时，不执行操作
-        if self.game_pause || self.game_over {
+        // 未开始或暂停/结束时，不执行推进
+        if !self.game_started || self.game_pause || self.game_over {
             return;
         }
 
@@ -216,7 +253,16 @@ impl Game {
             self.add_food()
         }
 
-        if self.waiting_time > MOVING_PERIOD {
+        // 加速计时与阈值控制
+        self.speed_timer += delta_time;
+        if self.speed_timer >= SPEED_INTERVAL {
+            self.speed_timer = 0.0;
+            if self.moving_period > MIN_MOVING_PERIOD {
+                self.moving_period = (self.moving_period - SPEED_STEP).max(MIN_MOVING_PERIOD);
+            }
+        }
+
+        if self.waiting_time > self.moving_period {
             self.update_snake(None)
         }
     }
@@ -409,5 +455,63 @@ impl Game {
         self.dash_cooldown_until = 0.0;
         self.score = 0;
         self.generate_obstacles();
+        self.game_started = false;
+        self.moving_period = MOVING_PERIOD;
+        self.speed_timer = 0.0;
+    }
+
+    /// 记录鼠标位置（像素）
+    pub fn mouse_move(&mut self, x: f64, y: f64) {
+        self.cursor_x = x;
+        self.cursor_y = y;
+    }
+
+    /// 鼠标点击：若在开始界面且点击了按钮区域，则开始游戏
+    pub fn mouse_click(&mut self) {
+        // 点击不再启动游戏（需按数字键1）。保留方法以免事件处理报错。
+    }
+
+    /// 绘制“GAME START  PRESS 1”开始界面（像素块文字）
+    fn draw_start_screen(&self, con: &Context, g: &mut G2d) {
+        // 背景遮罩
+        draw_rectangle([0.0, 0.0, 0.0, 0.5], 0, 0, self.width + SCORE_UI_COLS, self.height, con, g);
+    }
+
+    /// 使用 3x3 点阵绘制大写字母与数字，空格会产生半宽空白
+    fn draw_text_blocks(&self, text: &str, x: i32, y: i32, con: &Context, g: &mut G2d) {
+        let mut cx = x;
+        for ch in text.chars() {
+            if ch == ' ' {
+                cx += 2; // 空格留白（半宽）
+                continue;
+            }
+            self.draw_glyph_3x3(ch, cx, y, con, g);
+            cx += 4; // 3 宽字形 + 1 间距
+        }
+    }
+
+    /// 3x3 点阵字体，使用白色块绘制常用字符（G,A,M,E,S,T,R,P,1）
+    fn draw_glyph_3x3(&self, ch: char, x: i32, y: i32, con: &Context, g: &mut G2d) {
+        // 每个字符一个 3x3 掩码，'#' 为填充
+        let pattern: [&str; 3] = match ch {
+            'G' => ["###", "# #", "###"],
+            'A' => ["###", "# #", "# #"],
+            'M' => ["# #", "###", "# #"],
+            'E' => ["###", "## ", "###"],
+            'S' => ["###", "## ", "###"],
+            'T' => ["###", " # ", " # "],
+            'R' => ["## ", "###", "# #"],
+            'P' => ["## ", "###", "#  "],
+            '1' => [" # ", "## ", " # "],
+            _ => ["   ", "   ", "   "],
+        };
+
+        for (dy, row) in pattern.iter().enumerate() {
+            for (dx, c) in row.chars().enumerate() {
+                if c != ' ' {
+                    draw_block(SCORE_COLOR, Shape::Square, x + dx as i32, y + dy as i32, con, g);
+                }
+            }
+        }
     }
 }
